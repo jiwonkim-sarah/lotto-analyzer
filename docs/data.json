@@ -1,6 +1,31 @@
 {
- "generated_at": "2026-12-30T20:10:58+09:00",
+ "generated_at": "2026-12-30T20:15:38+09:00",
  "source": "smok95/lotto + lotto645-lab + 동행복권 공식 API",
+ "sources": [
+  {
+   "name": "smok95/lotto",
+   "kind": "mirror",
+   "ok": true,
+   "latest": 1255,
+   "draws": 1255
+  },
+  {
+   "name": "lotto645-lab",
+   "kind": "mirror",
+   "ok": true,
+   "latest": 1256,
+   "draws": 1256
+  },
+  {
+   "name": "동행복권 공식 API",
+   "kind": "official",
+   "ok": true,
+   "latest": 1256,
+   "checked": 10,
+   "added": [],
+   "fixed": []
+  }
+ ],
  "latest": {
   "no": 1256,
   "date": "2026-12-26",

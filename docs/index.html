@@ -615,9 +615,22 @@ footer a { color: var(--ink-2); }
       return [b.label + "번", b.count + "회", b.pct + "%", b.expected_pct + "%"];
     }));
 
-  document.getElementById("foot").innerHTML =
-    "데이터 " + D.totals.all_draws + "회 전체 수집 · 생성 " + D.generated_at.replace("T", " ").slice(0, 16) +
-    " (KST) · 출처 " + D.source + " · 매주 일요일 13:00 KST 자동 갱신";
+  /* 소스별 성패를 그대로 노출한다 — 수집이 조용히 멈추는 걸 사이트에서 바로 보려고.
+     error 문자열은 외부 서버가 준 메시지를 품을 수 있으므로 textContent로만 넣는다. */
+  var srcTxt = D.source;
+  if (D.sources) {
+    srcTxt = D.sources.map(function (s) {
+      if (!s.ok) return "✕ " + s.name + " (" + (s.error || "실패") + ")";
+      return "✓ " + s.name + (s.latest ? " " + s.latest + "회" : "");
+    }).join(" · ");
+  }
+  var foot = document.getElementById("foot");
+  foot.textContent = "";
+  foot.appendChild(h("span", null,
+    "데이터 " + D.totals.all_draws + "회 전체 수집 · 생성 " +
+    D.generated_at.replace("T", " ").slice(0, 16) + " (KST) · 매주 일요일 13:00 KST 자동 갱신"));
+  foot.appendChild(document.createElement("br"));
+  foot.appendChild(h("span", null, "출처 " + srcTxt));
 
   /* ------------------------------------------------------------- render: charts */
   function redraw() {

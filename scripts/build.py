@@ -40,6 +40,7 @@ LAB_URL = "https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lo
 # 최신 몇 회차만 보강하면 되므로 요청 한 번이면 충분하다.
 OFFICIAL_URL = "https://www.dhlottery.co.kr/lt645/selectPstLt645InfoNew.do?srchDir=center&srchLtEpsd={}"
 OFFICIAL_REFERER = "https://www.dhlottery.co.kr/lt645/result"
+OFFICIAL_NAME = "동행복권 공식 API"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 KST = timezone(timedelta(hours=9))
@@ -148,14 +149,22 @@ def top_up(merged):
 
     공식 API는 한 번에 10회차만 주므로, 미러가 그보다 더 뒤처져 있으면 더 못 가져올
     때까지 창을 밀어 올린다. 공식이 원본이므로 미러와 어긋나면 공식 쪽으로 덮어쓴다.
+
+    배포된 data.json에 남길 상태 한 건을 돌려준다.
     """
-    added, fixed = [], []
+    added, fixed, seen = [], [], 0
     for _ in range(MAX_TOPUP_PAGES):
         try:
             official = fetch_official(max(merged))
         except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError) as e:
             print(f"공식 API 실패: {type(e).__name__} {e} — 미러 데이터만 사용합니다.")
-            return
+            return {
+                "name": OFFICIAL_NAME,
+                "kind": "official",
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}"[:200],
+            }
+        seen += len(official)
         new_nos = [d["no"] for d in official if d["no"] not in merged]
         for d in official:
             prev = merged.get(d["no"])
@@ -168,21 +177,39 @@ def top_up(merged):
     else:
         print(f"경고: 공식 API 보강을 {MAX_TOPUP_PAGES}회 돌고도 끝나지 않았습니다.")
     print(f"공식 API 보강: 추가 {sorted(added)}, 미러 정정 {sorted(set(fixed))}")
+    return {
+        "name": OFFICIAL_NAME,
+        "kind": "official",
+        "ok": True,
+        "latest": max(merged),
+        "checked": seen,
+        "added": sorted(added),
+        "fixed": sorted(set(fixed)),
+    }
 
 
 def collect():
-    merged, conflicts, ok = {}, [], 0
+    """전 회차 목록과, 각 소스가 이번 실행에서 어땠는지를 함께 돌려준다."""
+    merged, conflicts, ok, status = {}, [], 0, []
     for name, fn in MIRRORS:
         try:
             draws = fn()
         except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError) as e:
             print(f"미러 '{name}' 실패: {type(e).__name__} {e}")
+            status.append(
+                {"name": name, "kind": "mirror", "ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+            )
             continue
         if not draws:
             print(f"미러 '{name}' 비어 있음 — 건너뜁니다.")
+            status.append({"name": name, "kind": "mirror", "ok": False, "error": "빈 응답"})
             continue
         ok += 1
-        print(f"미러 '{name}': {len(draws)}회 (최신 {max(d['no'] for d in draws)}회)")
+        latest = max(d["no"] for d in draws)
+        print(f"미러 '{name}': {len(draws)}회 (최신 {latest}회)")
+        status.append(
+            {"name": name, "kind": "mirror", "ok": True, "latest": latest, "draws": len(draws)}
+        )
         for d in draws:
             prev = merged.get(d["no"])
             if prev is None:
@@ -196,7 +223,7 @@ def collect():
         # 미러끼리 번호가 어긋나면 어느 쪽이 맞는지 알 수 없으므로 멈춘다.
         raise SystemExit(f"미러 간 데이터 불일치: {sorted(set(conflicts))[:10]}회")
 
-    top_up(merged)
+    status.append(top_up(merged))
 
     draws = [merged[n] for n in sorted(merged)]
     expected = list(range(1, len(draws) + 1))
@@ -205,7 +232,7 @@ def collect():
         raise SystemExit(f"회차 번호가 연속적이지 않습니다. 누락: {missing}")
 
     check_fresh(draws)
-    return draws
+    return draws, status
 
 
 # --------------------------------------------------------------------------- 분석
@@ -511,7 +538,7 @@ def recommend(stats, seed):
 
 
 def main():
-    draws = collect()
+    draws, sources = collect()
     stats = analyse(draws)
     latest = draws[-1]
     window = stats["window"]
@@ -520,7 +547,9 @@ def main():
 
     payload = {
         "generated_at": datetime.now(KST).isoformat(timespec="seconds"),
-        "source": " + ".join([*(name for name, _ in MIRRORS), "동행복권 공식 API"]),
+        # 푸터에 그대로 찍히는 문자열. 이번 실행에서 실제로 성공한 소스만 담는다.
+        "source": " + ".join(s["name"] for s in sources if s["ok"]) or "없음",
+        "sources": sources,
         "latest": latest,
         "next_draw_no": latest["no"] + 1,
         "window": {
