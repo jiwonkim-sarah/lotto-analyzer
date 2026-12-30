@@ -3,13 +3,15 @@
 표준 라이브러리만 사용한다 (GitHub Actions에서 의존성 설치 없이 돌리기 위해).
 출력: docs/data.json
 
-데이터 소스 (여러 미러를 합쳐서 쓴다 — 하나가 멈춰도 나머지로 메운다)
-  - https://smok95.github.io/lotto/results/all.json
-  - https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lotto-data.json
+데이터 소스
+  이력(전 회차) — 미러를 합쳐서 쓴다. 하나가 멈춰도 나머지로 메운다.
+    - https://smok95.github.io/lotto/results/all.json
+    - https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lotto-data.json
+  최신 회차 — 동행복권 공식 API. 원본이므로 미러와 어긋나면 이쪽을 따른다.
+    - https://www.dhlottery.co.kr/lt645/selectPstLt645InfoNew.do
 
-동행복권 공식 API(common.do?method=getLottoNumber)는 2026년 12월 기준 홈으로
-302 리다이렉트되어 더는 쓸 수 없다. 게다가 공식 사이트는 해외 IP를 막기 때문에
-GitHub Actions 러너에서는 어차피 닿지 않는다. 그래서 미러만 사용한다.
+예전 공식 API(common.do?method=getLottoNumber)는 사이트 개편으로 폐기되어
+홈으로 302 리다이렉트된다. 경로가 /lt645/ 아래로 옮겨간 것이라 다시 쓸 수 있다.
 
 미러가 멈추면 조용히 같은 데이터를 다시 쓰는 대신 빌드를 실패시킨다
 (아래 check_fresh 참고) — 그래야 갱신이 멈춘 걸 바로 알 수 있다.
@@ -34,6 +36,10 @@ OUT = ROOT / "docs" / "data.json"
 
 SMOK95_URL = "https://smok95.github.io/lotto/results/all.json"
 LAB_URL = "https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lotto-data.json"
+# srchLtEpsd=N 이면 N 언저리 10회차를 내림차순으로 준다(최신 쪽으로 붙어서 잘린다).
+# 최신 몇 회차만 보강하면 되므로 요청 한 번이면 충분하다.
+OFFICIAL_URL = "https://www.dhlottery.co.kr/lt645/selectPstLt645InfoNew.do?srchDir=center&srchLtEpsd={}"
+OFFICIAL_REFERER = "https://www.dhlottery.co.kr/lt645/result"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 KST = timezone(timedelta(hours=9))
@@ -45,6 +51,7 @@ YEARS = 5
 BALL_MIN, BALL_MAX = 1, 45
 PICK = 6
 EXCLUDE = 5  # 5번 전략에서 제외할 "가능성이 가장 낮은" 번호 개수
+MAX_TOPUP_PAGES = 6  # 공식 API 보강 창(10회차)을 최대 몇 번까지 밀어 올릴지
 
 BANDS = [(1, 10), (11, 20), (21, 30), (31, 40), (41, 45)]
 
@@ -52,8 +59,10 @@ BANDS = [(1, 10), (11, 20), (21, 30), (31, 40), (41, 45)]
 # --------------------------------------------------------------------------- 수집
 
 
-def _get(url, timeout=45):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json,*/*"})
+def _get(url, timeout=45, extra_headers=None):
+    headers = {"User-Agent": UA, "Accept": "application/json,*/*"}
+    headers.update(extra_headers or {})
+    req = urllib.request.Request(url, headers=headers)
     ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return resp.read().decode("utf-8", errors="replace")
@@ -90,6 +99,29 @@ def fetch_lab():
     return out
 
 
+def fetch_official(around_no):
+    """공식 API에서 around_no 언저리 10회차를 가져온다. 차단/대기 페이지면 빈 목록."""
+    raw = _get(
+        OFFICIAL_URL.format(around_no),
+        timeout=25,
+        extra_headers={"Referer": OFFICIAL_REFERER, "Accept-Language": "ko-KR,ko;q=0.9"},
+    )
+    if not raw.lstrip().startswith("{"):
+        # 개편 전처럼 HTML(대기열·차단·리다이렉트)이 오면 JSON이 아니다.
+        raise ValueError("JSON이 아닌 응답 — 공식 사이트 차단/개편 가능성")
+    out = []
+    for it in (json.loads(raw).get("data") or {}).get("list") or []:
+        d = _norm(
+            it["ltEpsd"],
+            f"{it['ltRflYmd'][:4]}-{it['ltRflYmd'][4:6]}-{it['ltRflYmd'][6:8]}",
+            [it[f"tm{i}WnNo"] for i in range(1, PICK + 1)],
+            it["bnsWnNo"],
+        )
+        if d:
+            out.append(d)
+    return out
+
+
 MIRRORS = [("smok95/lotto", fetch_smok95), ("lotto645-lab", fetch_lab)]
 
 
@@ -106,9 +138,36 @@ def check_fresh(draws):
     if have < want:
         raise SystemExit(
             f"데이터가 낡았습니다: 최신 회차 {have}회인데 {want}회까지 나왔어야 합니다. "
-            "미러가 멈춘 것으로 보입니다 — scripts/build.py의 MIRRORS를 확인하세요."
+            "공식 API와 미러가 모두 멈춘 것으로 보입니다 — scripts/build.py의 수집 섹션을 확인하세요."
         )
     print(f"신선도 OK: {have}회 (기대 {want}회)")
+
+
+def top_up(merged):
+    """미러가 아직 못 따라온 최신 회차를 공식 API로 메운다.
+
+    공식 API는 한 번에 10회차만 주므로, 미러가 그보다 더 뒤처져 있으면 더 못 가져올
+    때까지 창을 밀어 올린다. 공식이 원본이므로 미러와 어긋나면 공식 쪽으로 덮어쓴다.
+    """
+    added, fixed = [], []
+    for _ in range(MAX_TOPUP_PAGES):
+        try:
+            official = fetch_official(max(merged))
+        except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError) as e:
+            print(f"공식 API 실패: {type(e).__name__} {e} — 미러 데이터만 사용합니다.")
+            return
+        new_nos = [d["no"] for d in official if d["no"] not in merged]
+        for d in official:
+            prev = merged.get(d["no"])
+            if prev and (prev["numbers"] != d["numbers"] or prev["bonus"] != d["bonus"]):
+                fixed.append(d["no"])
+            merged[d["no"]] = d
+        added += new_nos
+        if not new_nos:  # 더 최신이 없으면 끝
+            break
+    else:
+        print(f"경고: 공식 API 보강을 {MAX_TOPUP_PAGES}회 돌고도 끝나지 않았습니다.")
+    print(f"공식 API 보강: 추가 {sorted(added)}, 미러 정정 {sorted(set(fixed))}")
 
 
 def collect():
@@ -136,6 +195,8 @@ def collect():
     if conflicts:
         # 미러끼리 번호가 어긋나면 어느 쪽이 맞는지 알 수 없으므로 멈춘다.
         raise SystemExit(f"미러 간 데이터 불일치: {sorted(set(conflicts))[:10]}회")
+
+    top_up(merged)
 
     draws = [merged[n] for n in sorted(merged)]
     expected = list(range(1, len(draws) + 1))
@@ -459,7 +520,7 @@ def main():
 
     payload = {
         "generated_at": datetime.now(KST).isoformat(timespec="seconds"),
-        "source": " + ".join(name for name, _ in MIRRORS),
+        "source": " + ".join([*(name for name, _ in MIRRORS), "동행복권 공식 API"]),
         "latest": latest,
         "next_draw_no": latest["no"] + 1,
         "window": {
