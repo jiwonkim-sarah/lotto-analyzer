@@ -1,5 +1,5 @@
 window.LOTTO_DATA = {
- "generated_at": "2026-12-30T20:15:38+09:00",
+ "generated_at": "2026-12-30T20:15:59+09:00",
  "source": "smok95/lotto + lotto645-lab + 동행복권 공식 API",
  "sources": [
   {
