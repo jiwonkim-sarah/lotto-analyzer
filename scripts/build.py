@@ -3,9 +3,16 @@
 표준 라이브러리만 사용한다 (GitHub Actions에서 의존성 설치 없이 돌리기 위해).
 출력: docs/data.json
 
-데이터 소스
-  1차: https://smok95.github.io/lotto/results/all.json  (전 회차 미러)
-  2차: 동행복권 공식 JSON API (미러에 아직 없는 최신 회차 보강용, 실패해도 무시)
+데이터 소스 (여러 미러를 합쳐서 쓴다 — 하나가 멈춰도 나머지로 메운다)
+  - https://smok95.github.io/lotto/results/all.json
+  - https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lotto-data.json
+
+동행복권 공식 API(common.do?method=getLottoNumber)는 2026년 12월 기준 홈으로
+302 리다이렉트되어 더는 쓸 수 없다. 게다가 공식 사이트는 해외 IP를 막기 때문에
+GitHub Actions 러너에서는 어차피 닿지 않는다. 그래서 미러만 사용한다.
+
+미러가 멈추면 조용히 같은 데이터를 다시 쓰는 대신 빌드를 실패시킨다
+(아래 check_fresh 참고) — 그래야 갱신이 멈춘 걸 바로 알 수 있다.
 """
 
 import json
@@ -25,11 +32,15 @@ if hasattr(sys.stdout, "reconfigure"):
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "data.json"
 
-MIRROR_URL = "https://smok95.github.io/lotto/results/all.json"
-OFFICIAL_URL = "https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={}"
+SMOK95_URL = "https://smok95.github.io/lotto/results/all.json"
+LAB_URL = "https://raw.githubusercontent.com/lerder78-cloud/lotto645-lab/HEAD/lotto-data.json"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 KST = timezone(timedelta(hours=9))
+# 1회차 추첨(2002-12-07 토 20:45 KST) 다음날 오전 9시. 이 시각을 기준으로 주 단위로
+# "지금쯤 몇 회차까지 나왔어야 하는가"를 센다. 추첨 직후가 아니라 반나절 뒤를 기준으로
+# 잡아야 미러 반영 지연이나 토요일 밤 푸시에서 헛되이 실패하지 않는다.
+FRESH_EPOCH = datetime(2002, 12, 8, 9, 0, tzinfo=KST)
 YEARS = 5
 BALL_MIN, BALL_MAX = 1, 45
 PICK = 6
@@ -48,58 +59,91 @@ def _get(url, timeout=45):
         return resp.read().decode("utf-8", errors="replace")
 
 
-def fetch_mirror():
-    raw = json.loads(_get(MIRROR_URL))
-    draws = []
-    for row in raw:
-        nums = row.get("numbers")
-        if not nums or len(nums) != PICK:
-            continue
-        draws.append(
-            {
-                "no": int(row["draw_no"]),
-                "date": str(row["date"])[:10],
-                "numbers": sorted(int(n) for n in nums),
-                "bonus": int(row["bonus_no"]),
-            }
-        )
-    draws.sort(key=lambda d: d["no"])
-    return draws
-
-
-def fetch_official(draw_no):
-    """공식 API로 단일 회차 조회. 대기열/차단 시 None."""
-    try:
-        body = _get(OFFICIAL_URL.format(draw_no), timeout=20).lstrip()
-        if not body.startswith("{"):
-            return None
-        row = json.loads(body)
-        if row.get("returnValue") != "success":
-            return None
-        nums = sorted(int(row[f"drwtNo{i}"]) for i in range(1, 7))
-        return {
-            "no": int(row["drwNo"]),
-            "date": str(row["drwNoDate"])[:10],
-            "numbers": nums,
-            "bonus": int(row["bnusNo"]),
-        }
-    except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError):
+def _norm(no, date, numbers, bonus):
+    nums = sorted(int(n) for n in numbers)
+    if len(nums) != PICK or len(set(nums)) != PICK:
         return None
+    if not all(BALL_MIN <= n <= BALL_MAX for n in nums):
+        return None
+    return {"no": int(no), "date": str(date)[:10], "numbers": nums, "bonus": int(bonus)}
+
+
+def fetch_smok95():
+    """{"draw_no":1255,"numbers":[...],"bonus_no":27,"date":"2026-12-19T00:00:00Z"} 배열."""
+    out = []
+    for row in json.loads(_get(SMOK95_URL)):
+        d = _norm(row["draw_no"], row["date"], row.get("numbers") or [], row["bonus_no"])
+        if d:
+            out.append(d)
+    return out
+
+
+def fetch_lab():
+    """{"rows": [[회차, "YYYY-MM-DD", n1..n6, 보너스], ...]} 형태."""
+    out = []
+    for r in json.loads(_get(LAB_URL)).get("rows", []):
+        if len(r) < 9:
+            continue
+        d = _norm(r[0], r[1], r[2:8], r[8])
+        if d:
+            out.append(d)
+    return out
+
+
+MIRRORS = [("smok95/lotto", fetch_smok95), ("lotto645-lab", fetch_lab)]
+
+
+def expected_latest_no(now=None):
+    """지금 시점에 이미 추첨이 끝났어야 할 최신 회차 번호."""
+    now = now or datetime.now(KST)
+    return 1 + (now - FRESH_EPOCH).days // 7
+
+
+def check_fresh(draws):
+    """미러가 멈춰 같은 데이터를 재배포하는 상황을 빌드 실패로 드러낸다."""
+    want = expected_latest_no()
+    have = draws[-1]["no"]
+    if have < want:
+        raise SystemExit(
+            f"데이터가 낡았습니다: 최신 회차 {have}회인데 {want}회까지 나왔어야 합니다. "
+            "미러가 멈춘 것으로 보입니다 — scripts/build.py의 MIRRORS를 확인하세요."
+        )
+    print(f"신선도 OK: {have}회 (기대 {want}회)")
 
 
 def collect():
-    draws = fetch_mirror()
-    if not draws:
-        raise SystemExit("데이터 수집 실패: 미러에서 회차를 하나도 받지 못했습니다.")
+    merged, conflicts, ok = {}, [], 0
+    for name, fn in MIRRORS:
+        try:
+            draws = fn()
+        except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError) as e:
+            print(f"미러 '{name}' 실패: {type(e).__name__} {e}")
+            continue
+        if not draws:
+            print(f"미러 '{name}' 비어 있음 — 건너뜁니다.")
+            continue
+        ok += 1
+        print(f"미러 '{name}': {len(draws)}회 (최신 {max(d['no'] for d in draws)}회)")
+        for d in draws:
+            prev = merged.get(d["no"])
+            if prev is None:
+                merged[d["no"]] = d
+            elif prev["numbers"] != d["numbers"] or prev["bonus"] != d["bonus"]:
+                conflicts.append(d["no"])
 
-    # 미러가 아직 반영하지 못한 최신 회차를 공식 API로 최대 3회 보강 시도.
-    for _ in range(3):
-        nxt = fetch_official(draws[-1]["no"] + 1)
-        if not nxt:
-            break
-        draws.append(nxt)
-        print(f"공식 API로 {nxt['no']}회 보강")
+    if not ok:
+        raise SystemExit("데이터 수집 실패: 모든 미러에서 회차를 받지 못했습니다.")
+    if conflicts:
+        # 미러끼리 번호가 어긋나면 어느 쪽이 맞는지 알 수 없으므로 멈춘다.
+        raise SystemExit(f"미러 간 데이터 불일치: {sorted(set(conflicts))[:10]}회")
 
+    draws = [merged[n] for n in sorted(merged)]
+    expected = list(range(1, len(draws) + 1))
+    if [d["no"] for d in draws] != expected:
+        missing = sorted(set(expected) - set(merged))[:10]
+        raise SystemExit(f"회차 번호가 연속적이지 않습니다. 누락: {missing}")
+
+    check_fresh(draws)
     return draws
 
 
@@ -415,7 +459,7 @@ def main():
 
     payload = {
         "generated_at": datetime.now(KST).isoformat(timespec="seconds"),
-        "source": "smok95/lotto (동행복권 미러) + 동행복권 공식 API",
+        "source": " + ".join(name for name, _ in MIRRORS),
         "latest": latest,
         "next_draw_no": latest["no"] + 1,
         "window": {
